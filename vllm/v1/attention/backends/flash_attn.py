@@ -3,6 +3,7 @@
 """Attention layer with FlashAttention."""
 
 import copy
+import os
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -33,6 +34,15 @@ from vllm.v1.attention.ops.common import cp_lse_ag_out_rs
 from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.worker.workspace import current_workspace_manager
+
+# ===================== KV Cache 采集相关 =====================
+import os as _kv_os
+import pickle as _kv_pickle
+
+_kv_capture_data: list[dict] = []   # 采集数据存储（子进程内）
+_kv_capture_flag_file = "/tmp/vllm_kv_capture_enabled"
+_kv_capture_data_file = "/tmp/vllm_kv_capture_data.pkl"
+_kv_capture_batch_threshold: int = 512  # num_tokens <= 此值视为 decode
 
 if is_flash_attn_varlen_func_available():
     from vllm.v1.attention.backends.fa_utils import (
@@ -662,6 +672,9 @@ class FlashAttentionImpl(AttentionImpl):
 
         self.supports_quant_query_input = flash_attn_supports_quant_query_input()
 
+        # INT8 动态量化开关
+        self.block_size_for_int8 = None  # 在 forward 时从 kv_cache shape 获取
+
         vllm_config = get_current_vllm_config_or_none()
         dcp_a2a = (
             vllm_config is not None
@@ -801,6 +814,17 @@ class FlashAttentionImpl(AttentionImpl):
                 )
                 return output
             else:
+                # ===== INT8 动态量化分支 =====
+                if os.path.exists("/tmp/vllm_int8_quant_enabled"):
+                    self._forward_int8(
+                        query[:num_actual_tokens],
+                        key_cache,
+                        value_cache,
+                        output[:num_actual_tokens],
+                        attn_metadata,
+                    )
+                    return output
+                # ===== 原始路径 =====
                 sliding_window_size = (
                     list(self.sliding_window)
                     if self.sliding_window is not None
@@ -872,6 +896,24 @@ class FlashAttentionImpl(AttentionImpl):
             # For encoder attention,
             # we use direct Q, K, V tensors without caching
             return
+
+        # ===================== 采集逻辑（开始）=====================
+        global _kv_capture_data
+        if _kv_os.path.exists(_kv_capture_flag_file):
+            num_tokens = key.shape[0]
+            if num_tokens <= _kv_capture_batch_threshold:
+                _kv_capture_data.append({
+                    "layer": layer.layer_name,
+                    "key": key.detach().cpu().clone().float(),
+                    "value": value.detach().cpu().clone().float(),
+                })
+        elif _kv_capture_data:
+            # 标记文件已被删除（主进程调用了 kv_capture_stop）
+            # 自动将采集到的数据 dump 到文件，供主进程读取
+            with open(_kv_capture_data_file, "wb") as f:
+                _kv_pickle.dump(_kv_capture_data, f)
+            _kv_capture_data = []
+        # ===================== 采集逻辑（结束）=====================
 
         # Scatter write into the KV cache using slot_mapping indices.
         # No TMA kernel is invoked here, so stride canonicalization is not needed.
@@ -993,6 +1035,34 @@ class FlashAttentionImpl(AttentionImpl):
             query_attn_out,
             query_lse,
         )
+
+    def _forward_int8(
+        self,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+    ) -> None:
+        """INT8 per_channel 动态量化 PagedAttention 路径"""
+        from vllm.v1.attention.ops.int8_paged_attention import (
+            int8_per_channel_paged_attention,
+        )
+
+        block_size = key_cache.shape[1]
+        int8_output = int8_per_channel_paged_attention(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=attn_metadata.block_table,
+            seq_lens=attn_metadata.seq_lens,
+            query_start_loc=attn_metadata.query_start_loc,
+            softmax_scale=self.scale,
+            num_kv_heads=self.num_kv_heads,
+            num_heads=self.num_heads,
+            block_size=block_size,
+        )
+        output.copy_(int8_output)
 
     def _forward_encoder_attention(
         self,
@@ -1234,3 +1304,47 @@ def cascade_attention(
 
     # Merge prefix and suffix outputs, and store the result in output.
     merge_attn_states(output, prefix_output, prefix_lse, suffix_output, suffix_lse)
+
+
+# ===================== KV Cache 采集控制 API =====================
+
+def kv_capture_start(batch_threshold: int = 512):
+    """开始采集 KV cache（通过文件标记，跨进程可见）"""
+    with open(_kv_capture_flag_file, "w") as f:
+        f.write(str(batch_threshold))
+    print(f"[KV Capture] 开始采集, batch_threshold={batch_threshold}, pid={_kv_os.getpid()}")
+
+
+def kv_capture_stop() -> list[dict]:
+    """停止采集，从子进程读取 pickle 文件返回数据"""
+    # 删除标记文件，通知子进程停止采集
+    if _kv_os.path.exists(_kv_capture_flag_file):
+        _kv_os.remove(_kv_capture_flag_file)
+    # 从子进程写入的 pickle 文件读取数据
+    if _kv_os.path.exists(_kv_capture_data_file):
+        with open(_kv_capture_data_file, "rb") as f:
+            data = _kv_pickle.load(f)
+        _kv_os.remove(_kv_capture_data_file)
+        print(f"[KV Capture] 停止采集, 共 {len(data)} 条记录, pid={_kv_os.getpid()}")
+        return data
+    print(f"[KV Capture] 停止采集, 共 0 条记录, pid={_kv_os.getpid()}")
+    return []
+
+
+def kv_capture_save():
+    """子进程调用：将采集数据写入 pickle 文件"""
+    global _kv_capture_data
+    with open(_kv_capture_data_file, "wb") as f:
+        _kv_pickle.dump(_kv_capture_data, f)
+    print(f"[KV Capture] 已保存 {len(_kv_capture_data)} 条记录到 {_kv_capture_data_file}, pid={_kv_os.getpid()}")
+
+
+def kv_capture_get_data() -> list[dict]:
+    """获取采集数据（不停止采集）"""
+    return _kv_capture_data
+
+
+def kv_capture_clear():
+    """清空采集数据"""
+    global _kv_capture_data
+    _kv_capture_data = []
