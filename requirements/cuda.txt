@@ -15,7 +15,7 @@ apache-tvm-ffi==0.1.9
 tilelang==0.1.9
 # Cap nvidia-cudnn-frontend (transitive dep of flashinfer) due to
 # breaking changes in 1.19.0
-nvidia-cudnn-frontend>=1.13.0,<1.19.0
+nvidia-cudnn-frontend>=1.24.1,<1.25.0
 
 # Required for faster safetensors model loading
 fastsafetensors >= 0.2.2
